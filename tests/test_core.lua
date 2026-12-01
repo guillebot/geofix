@@ -2,6 +2,7 @@
 package.path = './GeoFix.lrplugin/?.lua;' .. package.path
 
 local Core = require 'GeoFixCore'
+local Xmp = require 'GeoFixXmp'
 
 local failures, passes = 0, 0
 
@@ -259,6 +260,20 @@ eq(exact.matches[1].delta, 0, 'exact delta')
 eq(exact.matches[1].gps.longitude, 6, 'exact longitude')
 eq(exact.counts.exact, 1, 'exact count')
 
+local earlierExact = rec('a-earlier', 1000, 1, 1)
+local laterExact = rec('z-later', 1000, 9, 9)
+local tied = Core.plan({ rec('need', 1000) }, { laterExact, earlierExact }, { maxDeltaSeconds = 1 })
+eq(tied.matches[1].method, 'exact', 'exact time with two donors')
+eq(tied.matches[1].donor.id, 'a-earlier', 'exact time prefers the earlier donor id')
+
+local badGps = rec('bad', 50, 95, 10)
+local invalidPlan = Core.plan({ badGps }, { stamp }, { maxDeltaSeconds = 600 })
+eq(#invalidPlan.invalidGps, 1, 'out of range gps is bucketed')
+eq(#invalidPlan.matches, 0, 'invalid gps is not overwritten')
+eq(#invalidPlan.alreadyTagged, 0, 'invalid gps is not already tagged')
+local invalidCsv = Core.buildReport(invalidPlan, { scope = 'tree', source = 'T' })
+check(invalidCsv:find('invalid_gps', 1, true) ~= nil, 'csv status invalid_gps')
+
 local crossed = rec('crossed', 5000)
 local dateline = Core.plan({ crossed }, {
 	rec('westedge', 0, 0, 179, 0),
@@ -306,16 +321,11 @@ eq(Core.classifyFolders({
 	{ id = 'b', parentId = 'p2' },
 }).kind, 'ambiguous', 'unrelated folders are rejected')
 
-check(Core.singleRootError(0, 'selection') == nil, 'selection does not need a folder')
-check(Core.singleRootError(3, 'selection') == nil, 'selection ignores extra folders')
-check(Core.singleRootError(1, 'tree') == nil, 'one folder is a valid project')
-check(Core.singleRootError(0, 'tree'):find('single folder', 1, true) ~= nil, 'missing folder explains what to select')
-check(Core.singleRootError(2, 'folder'):find('single root folder', 1, true) ~= nil, 'two folders are rejected')
-
 eq(Core.writeTimeoutSeconds(0), 120, 'write timeout base')
 eq(Core.writeTimeoutSeconds(100), 220, 'write timeout grows with matches')
 eq(Core.writeTimeoutSeconds(100000), 7200, 'write timeout cap')
 eq(Core.writeTimeoutSeconds(-5), 120, 'negative match count uses the base timeout')
+eq(Core.WRITE_CHUNK_SIZE, 500, 'catalog writes use chunks of 500')
 eq(Core.METADATA_CHUNK_SIZE, 1000, 'metadata is read in batches of 1000')
 eq(Core.LARGE_PROJECT_COUNT, 2000, 'large-project confirmation threshold')
 eq(Core.TEST_MODE_PAIR_LIMIT, 40, 'test mode warns above 40 pairs')
@@ -404,48 +414,75 @@ local _, newlines = bigCsv:gsub('\n', '\n')
 eq(newlines, 20001, 'csv has a header plus every photo')
 check(os.clock() - reportStarted < 10, '20k csv finished')
 -- sidecar path and XMP merge ------------------------------------------------
-eq(Core.sidecarPath('C:\\Photos\\Trip\\IMG_0001.CR3'), 'C:\\Photos\\Trip\\IMG_0001.xmp', 'windows raw gets a sibling xmp')
-eq(Core.sidecarPath('/Users/a/b.raw/IMG.NEF'), '/Users/a/b.raw/IMG.xmp', 'dots in a directory stay put')
-eq(Core.sidecarPath('C:\\Photos\\Trip\\photo'), 'C:\\Photos\\Trip\\photo.xmp', 'no extension still gets xmp')
-check(Core.sidecarPath('C:\\Photos\\Trip\\IMG_0001.CR3') ~= 'C:\\Photos\\Trip\\IMG_0001.CR3', 'sidecar is not the image')
-check(Core.sidecarPath('..') == nil, 'parent segment is not a sidecar target')
-local latText, latRef = Core.formatExifCoord(-33.5, true)
-local lonText, lonRef = Core.formatExifCoord(-70.25, false)
+eq(Xmp.sidecarPath('C:\\Photos\\Trip\\IMG_0001.CR3'), 'C:\\Photos\\Trip\\IMG_0001.xmp', 'windows raw gets a sibling xmp')
+eq(Xmp.sidecarPath('/Users/a/b.raw/IMG.NEF'), '/Users/a/b.raw/IMG.xmp', 'dots in a directory stay put')
+eq(Xmp.sidecarPath('C:\\Photos\\Trip\\photo'), 'C:\\Photos\\Trip\\photo.xmp', 'no extension still gets xmp')
+check(Xmp.sidecarPath('C:\\Photos\\Trip\\IMG_0001.CR3') ~= 'C:\\Photos\\Trip\\IMG_0001.CR3', 'sidecar is not the image')
+check(Xmp.sidecarPath('..') == nil, 'parent segment is not a sidecar target')
+local latText, latRef = Xmp.formatExifCoord(-33.5, true)
+local lonText, lonRef = Xmp.formatExifCoord(-70.25, false)
 eq(latText, '33,30.000000S', 'south latitude')
 eq(latRef, 'S', 'south ref')
 eq(lonText, '70,15.000000W', 'west longitude')
 eq(lonRef, 'W', 'west ref')
 
-local created = Core.upsertGpsXmp(nil, 41.40338, 2.17403, 12.5)
+local created = Xmp.upsertGpsXmp(nil, 41.40338, 2.17403, 12.5)
 check(created:find('exif:GPSLatitude="41,24.202800N"', 1, true) ~= nil, 'new sidecar latitude')
 check(created:find('exif:GPSLongitude="2,10.441800E"', 1, true) ~= nil, 'new sidecar longitude')
 check(created:find('exif:GPSAltitude="1250/100"', 1, true) ~= nil, 'new sidecar altitude')
+check(created:find('exif:GPSLatitudeRef="N"', 1, true) ~= nil, 'new sidecar latitude ref')
 check(created:find('IMG_', 1, true) == nil, 'new sidecar has no filename')
-local again = Core.upsertGpsXmp(created, 41.40338, 2.17403, 12.5)
+local again = Xmp.upsertGpsXmp(created, 41.40338, 2.17403, 12.5)
 local _, latCount = again:gsub('exif:GPSLatitude="', '')
 eq(latCount, 1, 'updating a sidecar does not duplicate latitude')
 
 local existing = '<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
 	.. '<rdf:Description rdf:about="" crs:HasSettings="True" exif:GPSLatitude="1,0.000000N" exif:GPSLongitude="2,0.000000E" exif:GPSAltitude="10/1">'
 	.. '</rdf:Description></rdf:RDF></x:xmpmeta>'
-local merged = Core.upsertGpsXmp(existing, 10, 20, nil)
+local merged = Xmp.upsertGpsXmp(existing, 10, 20, nil)
 check(merged:find('crs:HasSettings="True"', 1, true) ~= nil, 'existing sidecar metadata is kept')
 check(merged:find('exif:GPSLatitude="10,0.000000N"', 1, true) ~= nil, 'existing latitude is replaced')
+check(merged:find('exif:GPSLatitudeRef="N"', 1, true) ~= nil, 'latitude ref is inserted when missing')
 check(merged:find('exif:GPSAltitude="10/1"', 1, true) ~= nil, 'altitude is left unchanged when it is not copied')
 check(merged:find('1,0.000000N', 1, true) == nil, 'old latitude is gone')
 
 local elements = '<rdf:Description xmlns:exif="http://ns.adobe.com/exif/1.0/">'
 	.. '<exif:GPSLatitude>1,0.000000N</exif:GPSLatitude><exif:GPSLongitude>2,0.000000E</exif:GPSLongitude></rdf:Description>'
-local elemMerged = Core.upsertGpsXmp(elements, 5, 6, nil)
+local elemMerged = Xmp.upsertGpsXmp(elements, 5, 6, nil)
 check(elemMerged:find('<exif:GPSLatitude>5,0.000000N</exif:GPSLatitude>', 1, true) ~= nil, 'element latitude is replaced')
 local _, elemCount = elemMerged:gsub('<exif:GPSLatitude>', '')
 eq(elemCount, 1, 'element latitude is not duplicated')
 
 local bare = '<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" crs:Version="15.0"/></rdf:RDF></x:xmpmeta>'
-local inserted = Core.upsertGpsXmp(bare, 1, 2, nil)
+local inserted = Xmp.upsertGpsXmp(bare, 1, 2, nil)
 check(inserted:find('crs:Version="15.0"', 1, true) ~= nil, 'version survives insertion')
 check(inserted:find('exif:GPSLongitude="2,0.000000E"', 1, true) ~= nil, 'longitude is inserted')
-check(Core.upsertGpsXmp('this is not xmp', 1, 2, nil) == nil, 'non-xmp sidecar is refused')
+check(Xmp.upsertGpsXmp('this is not xmp', 1, 2, nil) == nil, 'non-xmp sidecar is refused')
+
+local function readFixture(name)
+	local file = assert(io.open('tests/fixtures/' .. name, 'rb'))
+	local data = file:read('*a')
+	file:close()
+	return data
+end
+
+local multi = Xmp.upsertGpsXmp(readFixture('multi_description_gps.xmp'), 1, 2, nil)
+eq(multi, nil, 'multi description with gps is refused')
+local _, multiErr = Xmp.upsertGpsXmp(readFixture('multi_description_gps.xmp'), 1, 2, nil)
+eq(multiErr, 'ambiguous XMP GPS', 'multi description error text')
+
+local noExif = Xmp.upsertGpsXmp(readFixture('no_exif_xmlns.xmp'), 3, 4, nil)
+check(noExif ~= nil and noExif:find('exif:GPSLatitude=', 1, true) ~= nil, 'no exif xmlns still gets gps attrs')
+
+local attrForm = Xmp.upsertGpsXmp(readFixture('attribute_gps.xmp'), 8, 9, nil)
+check(attrForm:find('exif:GPSLatitude="8,0.000000N"', 1, true) ~= nil, 'attribute form gps is replaced')
+
+local rows = {}
+Core.eachReportRow(blended, { scope = 'tree', source = 'T', copyAltitude = true }, function(line)
+	rows[#rows + 1] = line
+end)
+check(#rows >= 2, 'eachReportRow emits header and data')
+eq(rows[1]:sub(1, 5), 'scope', 'eachReportRow header')
 
 print(string.format('large plan: %.2fs', elapsed))
 

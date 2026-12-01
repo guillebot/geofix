@@ -2,6 +2,8 @@
 
 Fills in GPS coordinates for photos that have none.
 
+Licensed under the [MIT License](LICENSE).
+
 Select a root folder and GeoFix treats **that folder and every subfolder as one project**. A camera file in one subfolder can take its location from a phone photo in any other subfolder. Photos that already have coordinates are left as they are and can donate those coordinates to the others.
 
 For each photo that still needs a location, GeoFix uses the best fix it can justify:
@@ -142,16 +144,21 @@ The catalog update is allowed 120 seconds plus one second per match, and never m
 ```
 GeoFix.lrplugin/
   Info.lua                 plug-in manifest (menu entry, identifiers, version)
-  GeoFixMenuItem.lua       UI + Lightroom glue: scope, dialogs, metadata reads, catalog writes
+  GeoFixVersion.lua        version table shared by Info and the Plug-in Manager
+  GeoFixMenuItem.lua       settings, summary, orchestration
+  GeoFixCollect.lua        folder listing, project photos, metadata → records
+  GeoFixSidecar.lua        catalog chunk writes and XMP sidecar I/O
+  GeoFixXmp.lua            sidecar paths and GPS XMP merge (no SDK)
   GeoFixReview.lua         test mode: side-by-side preview of each match
   placeholder.png          shown while a preview is loading
-  GeoFixCore.lua           matching, scope text, summary, and CSV text; no SDK imports
+  GeoFixCore.lua           matching, scope text, summary, and CSV; no SDK imports
   GeoFixPrefs.lua          persisted settings and defaults
   GeoFixLogger.lua         log file setup (~/Documents/LrClassicLogs/GeoFix.log)
   PluginInfoProvider.lua   panel shown in the Plug-in Manager
 tests/
-  test_core.lua            unit tests for GeoFixCore (plain Lua, no Lightroom needed)
+  test_core.lua            unit tests for GeoFixCore / GeoFixXmp (plain Lua)
   test_menu_mock.lua       runs the whole menu command against a fake Lightroom SDK
+  fixtures/                sample XMP sidecars for merge tests
 ```
 
 The log records counts, the scope, and whether a CSV was written. It does not record coordinates or folder paths.
@@ -160,7 +167,7 @@ The log records counts, the scope, and whether a CSV was written. It does not re
 
 Lightroom Classic embeds Lua 5.1. Keep the code compatible with it: no `goto`, no integer division `//`, no bitwise operators, and no `table.unpack`.
 
-Wrap catalog and photo calls in `LrTasks.pcall`, never plain `pcall`. Those calls wait on the catalog, and a wait inside plain `pcall` fails with "We can only wait from within a task". Do not read metadata inside `withWriteAccessDo`; read it first.
+Wrap catalog and photo calls in `LrTasks.pcall`, never plain `pcall`. Those calls wait on the catalog, and a wait inside plain `pcall` fails with "We can only wait from within a task". Do not read metadata inside `withWriteAccessDo`; read it first. Catalog GPS writes run in chunks of 500 photos; sidecars are written afterward, with an optional retry for failures.
 
 The tests run on Lua 5.4 as well. From the repository root:
 
@@ -169,7 +176,9 @@ lua tests/test_core.lua
 lua tests/test_menu_mock.lua
 ```
 
-`test_core.lua` covers nearest-photo matching, interpolation, the speed and gap fallbacks, the antimeridian, scope wording, CSV escaping, XMP merging, and a 20,000-photo library. `test_menu_mock.lua` runs the menu command from folder detection to sidecar writes against a fake SDK that fails the way Lightroom does when a catalog call waits inside plain `pcall` or inside a write. Thumbnail review and the real catalog still need a pass in Lightroom Classic.
+GitLab CI runs the same two scripts (see `.gitlab-ci.yml`). Optional local lint: [luacheck](https://github.com/lunarmodules/luacheck) with `.luacheckrc` (Lua 5.1 + Lightroom `import` globals).
+
+`test_core.lua` covers nearest-photo matching, interpolation, the speed and gap fallbacks, the antimeridian, scope wording, CSV escaping, XMP merging (including fixtures), and a 20,000-photo library. `test_menu_mock.lua` runs the menu command from folder detection to sidecar writes against a fake SDK that fails the way Lightroom does when a catalog call waits inside plain `pcall` or inside a write. Thumbnail review and the real catalog still need a pass in Lightroom Classic.
 
 SDK reference: [Lightroom Classic SDK](https://developer.adobe.com/lightroom-classic/).
 
@@ -183,3 +192,4 @@ SDK reference: [Lightroom Classic SDK](https://developer.adobe.com/lightroom-cla
 - Test mode is practical for a few dozen pairs, not for thousands.
 - The image file is never modified. JPEG, HEIC, DNG, and TIFF get a sibling `.xmp` as well; some apps read GPS from inside those formats and ignore the sidecar. Lightroom still shows the catalog coordinates.
 - Undo does not revert sidecar files.
+- Catalog updates and sidecar writes are separate steps. A canceled or failed sidecar write can leave catalog GPS without a matching `.xmp`; the completion dialog reports that and can offer a retry.

@@ -309,7 +309,14 @@ local modules = {
 		message = function(title, text)
 			state.messages[#state.messages + 1] = text or title
 		end,
-		confirm = function() return 'ok' end,
+		confirm = function(title, _text, _ok, _cancel)
+			state.confirms = state.confirms or {}
+			state.confirms[#state.confirms + 1] = title
+			if state.confirmAnswers and state.confirmAnswers[1] then
+				return table.remove(state.confirmAnswers, 1)
+			end
+			return 'ok'
+		end,
 		runSavePanel = function() return state.reportPath end,
 	},
 	LrFileUtils = {
@@ -341,14 +348,32 @@ local modules = {
 			end
 		end,
 	},
-	LrProgressScope = function()
-		return {
+	LrProgressScope = function(args)
+		local title = type(args) == 'table' and args.title or ''
+		local scope = {
 			setCancelable = function() end,
-			isCanceled = function() return false end,
 			setPortionComplete = function() end,
 			setCaption = function() end,
 			done = function() end,
 		}
+		function scope:isCanceled()
+			if state.cancelSidecarsAfter and title:find('sidecar', 1, true) then
+				state.sidecarProgressTicks = (state.sidecarProgressTicks or 0) + 1
+				-- isCanceled is also polled before work; cancel after N completed writes.
+				if (state.sidecarsCompleted or 0) >= state.cancelSidecarsAfter then
+					return true
+				end
+			end
+			return false
+		end
+		local setPortion = scope.setPortionComplete
+		scope.setPortionComplete = function(_, i, total)
+			if title:find('sidecar', 1, true) then
+				state.sidecarsCompleted = i
+			end
+			return setPortion(_, i, total)
+		end
+		return scope
 	end,
 	LrTasks = {
 		pcall = rawPcall,
@@ -490,6 +515,8 @@ local function run(label, activeSourcesFor, opts)
 		dialogs = {},
 		messages = {},
 		warnings = {},
+		confirms = {},
+		confirmAnswers = opts.confirmAnswers,
 		batched = {},
 		pendingThumbs = {},
 		thumbRequests = 0,
@@ -498,6 +525,8 @@ local function run(label, activeSourcesFor, opts)
 		reportPath = opts.reportPath,
 		driveReview = opts.driveReview and true or false,
 		failThumbs = opts.failThumbs and true or false,
+		cancelSidecarsAfter = opts.cancelSidecarsAfter,
+		sidecarsCompleted = 0,
 	}
 	if opts.prepare then opts.prepare(photos) end
 	local chunk = assert(loadfile(os.getenv('GEOFIX_MENU_FILE') or 'GeoFix.lrplugin/GeoFixMenuItem.lua'))
@@ -707,6 +736,38 @@ do
 	local last = result.messages[#result.messages] or ''
 	check(last:find('Choose the project folder', 1, true) ~= nil, 'nothing selected: asks for a folder (' .. last .. ')')
 	check(photos[2].meta.gps == nil, 'nothing selected: no photo changed')
+	cleanup(photos)
+end
+
+do
+	local photos, result = run('oversized sidecar stays catalog-only', function(_root, trip) return { trip } end, {
+		confirmAnswers = { 'cancel' },
+		prepare = function(list)
+			local xmpPath = list[2].meta.path:gsub('%.[^.]+$', '') .. '.xmp'
+			local file = assert(io.open(xmpPath, 'wb'))
+			file:write(string.rep('x', 5 * 1024 * 1024 + 10))
+			file:close()
+		end,
+	})
+	check(result.failure == nil, 'oversized sidecar: no failure (' .. tostring(result.failure) .. ')')
+	check(type(photos[2].meta.gps) == 'table', 'oversized sidecar: catalog GPS was still written')
+	local last = result.messages[#result.messages] or ''
+	check(last:find('catalog GPS only', 1, true) ~= nil or last:find('could not be written', 1, true) ~= nil,
+		'oversized sidecar: reports sidecar failure (' .. last .. ')')
+	check(last:find('partially', 1, true) == nil, 'oversized sidecar: not reported as canceled')
+	local confirms = table.concat(result.confirms or {}, ' | ')
+	check(confirms:find('Retry failed sidecars', 1, true) ~= nil, 'oversized sidecar: offers retry')
+	cleanup(photos)
+end
+
+do
+	local photos, result = run('cancel mid-sidecar is partial', function(_root, trip) return { trip } end, {
+		cancelSidecarsAfter = 1,
+	})
+	check(result.failure == nil, 'cancel mid-sidecar: no failure (' .. tostring(result.failure) .. ')')
+	local last = result.messages[#result.messages] or ''
+	check(last:find('partially', 1, true) ~= nil, 'cancel mid-sidecar: says partial (' .. last .. ')')
+	check(type(photos[2].meta.gps) == 'table', 'cancel mid-sidecar: catalog updates still applied')
 	cleanup(photos)
 end
 

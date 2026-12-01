@@ -40,6 +40,7 @@ GeoFixCore.METADATA_CHUNK_SIZE = 1000
 GeoFixCore.SUMMARY_DETAIL_LIMIT = 40
 GeoFixCore.WRITE_TIMEOUT_BASE_SECONDS = 120
 GeoFixCore.WRITE_TIMEOUT_CAP_SECONDS = 7200
+GeoFixCore.WRITE_CHUNK_SIZE = 500
 
 local EARTH_RADIUS_M = 6371000
 
@@ -64,6 +65,30 @@ local function byTime(a, b)
 	return a.time < b.time
 end
 
+--- First index with time >= t, or n + 1 when every donor is earlier.
+local function upperBound(sortedDonors, t)
+	local lo, hi = 1, #sortedDonors + 1
+	while lo < hi do
+		local mid = math.floor((lo + hi) / 2)
+		if sortedDonors[mid].time < t then
+			lo = mid + 1
+		else
+			hi = mid
+		end
+	end
+	return lo
+end
+
+--- True when coordinates are present but outside valid ranges.
+function GeoFixCore.hasInvalidGps(record)
+	local gps = record and record.gps
+	if type(gps) ~= 'table' then return false end
+	local lat, lon = gps.latitude, gps.longitude
+	if type(lat) ~= 'number' or type(lon) ~= 'number' then return false end
+	if lat == 0 and lon == 0 then return false end
+	return lat < -90 or lat > 90 or lon < -180 or lon > 180
+end
+
 --- Filters a pool of records down to usable donors (have GPS and a timestamp),
 -- sorted by capture time ascending. Equal times are ordered by id.
 function GeoFixCore.sortedDonors(pool)
@@ -85,15 +110,10 @@ function GeoFixCore.findNearest(sortedDonors, t)
 	local n = #sortedDonors
 	if n == 0 then return nil, nil end
 
-	-- Binary search for the first donor with time >= t.
-	local lo, hi = 1, n
-	while lo < hi do
-		local mid = math.floor((lo + hi) / 2)
-		if sortedDonors[mid].time < t then
-			lo = mid + 1
-		else
-			hi = mid
-		end
+	local lo = upperBound(sortedDonors, t)
+	if lo > n then
+		local best = sortedDonors[n]
+		return best, math.abs(best.time - t)
 	end
 
 	local best = sortedDonors[lo]
@@ -117,22 +137,13 @@ function GeoFixCore.neighbors(sortedDonors, t)
 	local n = #sortedDonors
 	if n == 0 then return nil, nil end
 
-	local lo, hi = 1, n
-	while lo < hi do
-		local mid = math.floor((lo + hi) / 2)
-		if sortedDonors[mid].time < t then
-			lo = mid + 1
-		else
-			hi = mid
-		end
+	local lo = upperBound(sortedDonors, t)
+	if lo > n then
+		return sortedDonors[n], nil
 	end
-
-	if sortedDonors[lo].time >= t then
-		local pred = nil
-		if lo > 1 then pred = sortedDonors[lo - 1] end
-		return pred, sortedDonors[lo]
-	end
-	return sortedDonors[lo], nil
+	local pred = nil
+	if lo > 1 then pred = sortedDonors[lo - 1] end
+	return pred, sortedDonors[lo]
 end
 
 --- Great-circle distance in meters. Longitude wraps at the antimeridian.
@@ -183,12 +194,16 @@ function GeoFixCore.locate(sortedDonors, t, opts)
 	if maxSpeed < 0 then maxSpeed = 0 end
 
 	local pred, succ = GeoFixCore.neighbors(sortedDonors, t)
-	if succ and succ.time == t then
+	-- Same capture time: prefer the earlier donor (matches findNearest tie-break).
+	local exact = nil
+	if succ and succ.time == t then exact = succ end
+	if pred and pred.time == t then exact = pred end
+	if exact then
 		return {
 			method = 'exact',
-			donor = succ,
-			gps = { latitude = succ.gps.latitude, longitude = succ.gps.longitude },
-			altitude = succ.altitude,
+			donor = exact,
+			gps = { latitude = exact.gps.latitude, longitude = exact.gps.longitude },
+			altitude = exact.altitude,
 			delta = 0,
 			signedDelta = 0,
 		}
@@ -292,6 +307,7 @@ end
 --   tooFar        = { { target=, nearestDelta=, reason=, note= }, ... },
 --   noTimestamp   = { record, ... },
 --   alreadyTagged = { record, ... },
+--   invalidGps    = { record, ... },
 --   donorCount    = number,
 --   counts        = { exact=, nearest=, interpolated= },
 --   rejected      = { speed=, gap= },
@@ -318,6 +334,7 @@ function GeoFixCore.plan(targets, pool, opts)
 		tooFar = {},
 		noTimestamp = {},
 		alreadyTagged = {},
+		invalidGps = {},
 		donorCount = #donors,
 		counts = { exact = 0, nearest = 0, interpolated = 0 },
 		rejected = { speed = 0, gap = 0 },
@@ -329,6 +346,8 @@ function GeoFixCore.plan(targets, pool, opts)
 	for _, target in ipairs(targets) do
 		if GeoFixCore.hasGps(target) then
 			result.alreadyTagged[#result.alreadyTagged + 1] = target
+		elseif GeoFixCore.hasInvalidGps(target) then
+			result.invalidGps[#result.invalidGps + 1] = target
 		elseif type(target.time) ~= 'number' then
 			result.noTimestamp[#result.noTimestamp + 1] = target
 		else
@@ -508,21 +527,6 @@ function GeoFixCore.classifyFolders(records)
 	return { kind = 'siblings', parentId = shared }
 end
 
---- Nil when the scope can run. Otherwise a message naming what to select.
-function GeoFixCore.singleRootError(folderCount, scope)
-	if scope == 'selection' then return nil end
-	folderCount = tonumber(folderCount) or 0
-	if folderCount == 1 then return nil end
-	if folderCount < 1 then
-		return 'Select a single folder in the Folders panel. '
-			.. 'A folder that only contains subfolders is valid. '
-			.. 'The entire-tree and current-folder scopes use that folder as the project. '
-			.. 'Collections and All Photographs are not folder trees. '
-			.. 'To analyze a selection or filmstrip instead, choose Selected photos only.'
-	end
-	return 'More than one folder is selected. Click a single root folder so every subfolder is treated as the same project.'
-end
-
 --- Catalog write timeout. 120 seconds plus one second per match, capped at 2 hours.
 function GeoFixCore.writeTimeoutSeconds(matchCount)
 	local n = tonumber(matchCount) or 0
@@ -545,9 +549,10 @@ function GeoFixCore.summaryLines(plan, info)
 	local tooFar = plan.tooFar or {}
 	local noTimestamp = plan.noTimestamp or {}
 	local alreadyTagged = plan.alreadyTagged or {}
+	local invalidGps = plan.invalidGps or {}
 	local analyzed = info.photoCount
 	if type(analyzed) ~= 'number' then
-		analyzed = #matches + #tooFar + #noTimestamp + #alreadyTagged
+		analyzed = #matches + #tooFar + #noTimestamp + #alreadyTagged + #invalidGps
 	end
 
 	local lines = {
@@ -570,6 +575,10 @@ function GeoFixCore.summaryLines(plan, info)
 		#tooFar, GeoFixCore.formatDuration(info.maxDeltaSeconds or GeoFixCore.DEFAULT_MAX_DELTA_SECONDS))
 	if #noTimestamp > 0 then
 		lines[#lines + 1] = string.format('%d had no capture time and were skipped.', #noTimestamp)
+	end
+	if #invalidGps > 0 then
+		lines[#lines + 1] = string.format(
+			'%d had out-of-range GPS coordinates and were left unchanged.', #invalidGps)
 	end
 	if (rejected.speed or 0) > 0 then
 		lines[#lines + 1] = string.format(
@@ -781,6 +790,9 @@ function GeoFixCore.buildReport(plan, meta)
 	for _, target in ipairs(plan.noTimestamp or {}) do
 		add('no_timestamp', target, { note = 'No capture time' })
 	end
+	for _, target in ipairs(plan.invalidGps or {}) do
+		add('invalid_gps', target, { note = 'Out-of-range GPS coordinates left unchanged' })
+	end
 	for _, target in ipairs(plan.alreadyTagged or {}) do
 		add('already_tagged', target, { note = 'Already had GPS coordinates' })
 	end
@@ -788,185 +800,74 @@ function GeoFixCore.buildReport(plan, meta)
 	return table.concat(lines, '\n') .. '\n'
 end
 
---- XMP sidecar next to a photo. `IMG_0001.CR3` -> `IMG_0001.xmp` in the same directory.
--- The image path itself is never returned.
-function GeoFixCore.sidecarPath(photoPath)
-	if type(photoPath) ~= 'string' or photoPath == '' then return nil end
-	local slash = photoPath:match('^.*()[/\\]')
-	local dir, leaf
-	if slash then
-		dir = photoPath:sub(1, slash)
-		leaf = photoPath:sub(slash + 1)
-	else
-		dir = ''
-		leaf = photoPath
+GeoFixCore.PLAN_YIELD_EVERY = 2000
+
+--- Same as plan(), but calls onYield every PLAN_YIELD_EVERY targets when provided.
+function GeoFixCore.planWithYield(targets, pool, opts, onYield)
+	opts = opts or {}
+	if type(onYield) ~= 'function' or #targets < GeoFixCore.PLAN_YIELD_EVERY then
+		return GeoFixCore.plan(targets, pool, opts)
 	end
-	if leaf == '' or leaf == '.' or leaf == '..' then return nil end
-	if leaf:find('[/\\]', 1, false) then return nil end
-	local base = leaf:match('^(.*)%.[^%.\\/]+$')
-	if not base or base == '' then base = leaf end
-	if base == '' or base == '.' or base == '..' then return nil end
-	return dir .. base .. '.xmp'
+	local combined = {
+		matches = {},
+		tooFar = {},
+		noTimestamp = {},
+		alreadyTagged = {},
+		invalidGps = {},
+		donorCount = 0,
+		counts = { exact = 0, nearest = 0, interpolated = 0 },
+		rejected = { speed = 0, gap = 0 },
+		stats = nil,
+	}
+	local sum, worst, matchCount = 0, 0, 0
+	local startAt = 1
+	while startAt <= #targets do
+		local stopAt = math.min(startAt + GeoFixCore.PLAN_YIELD_EVERY - 1, #targets)
+		local slice = {}
+		for i = startAt, stopAt do
+			slice[#slice + 1] = targets[i]
+		end
+		local part = GeoFixCore.plan(slice, pool, opts)
+		combined.donorCount = part.donorCount
+		for _, m in ipairs(part.matches) do
+			combined.matches[#combined.matches + 1] = m
+			matchCount = matchCount + 1
+			sum = sum + (m.delta or 0)
+			if (m.delta or 0) > worst then worst = m.delta end
+		end
+		for _, item in ipairs(part.tooFar) do
+			combined.tooFar[#combined.tooFar + 1] = item
+		end
+		for _, item in ipairs(part.noTimestamp) do
+			combined.noTimestamp[#combined.noTimestamp + 1] = item
+		end
+		for _, item in ipairs(part.alreadyTagged) do
+			combined.alreadyTagged[#combined.alreadyTagged + 1] = item
+		end
+		for _, item in ipairs(part.invalidGps or {}) do
+			combined.invalidGps[#combined.invalidGps + 1] = item
+		end
+		for key, value in pairs(part.counts) do
+			combined.counts[key] = (combined.counts[key] or 0) + value
+		end
+		for key, value in pairs(part.rejected) do
+			combined.rejected[key] = (combined.rejected[key] or 0) + value
+		end
+		onYield(stopAt, #targets)
+		startAt = stopAt + 1
+	end
+	if matchCount > 0 then
+		combined.stats = { maxDelta = worst, avgDelta = sum / matchCount }
+	end
+	return combined
 end
 
---- EXIF GPS text used by Lightroom sidecars, e.g. "41,24.202800N".
--- @return text, ref ("N"/"S" or "E"/"W")
-function GeoFixCore.formatExifCoord(degrees, isLatitude)
-	local negative = degrees < 0
-	local ref
-	if isLatitude then
-		ref = negative and 'S' or 'N'
-	else
-		ref = negative and 'W' or 'E'
+--- Iterator-friendly CSV rows (header first). Used to stream large reports.
+function GeoFixCore.eachReportRow(plan, meta, emit)
+	local csv = GeoFixCore.buildReport(plan, meta):gsub('\n+$', '')
+	for line in (csv .. '\n'):gmatch('(.-)\n') do
+		emit(line)
 	end
-	local absv = math.abs(degrees)
-	local deg = math.floor(absv)
-	local minutes = (absv - deg) * 60
-	if minutes >= 59.9999995 then
-		minutes = 0
-		deg = deg + 1
-	end
-	return string.format('%d,%.6f%s', deg, minutes, ref), ref
-end
-
-local function patternQuote(text)
-	return (text:gsub('(%W)', '%%%1'))
-end
-
-local function exifPrefix(xml)
-	local prefix = xml:match('xmlns:([%w_%-]+)="http://ns%.adobe%.com/exif/1%.0/"')
-	if prefix and prefix ~= '' then return prefix end
-	return 'exif'
-end
-
-local function hasExifTag(xml, prefix, tag)
-	if xml:find(prefix .. ':' .. tag .. '="', 1, true) then return true end
-	if xml:find(prefix .. ':' .. tag .. "='", 1, true) then return true end
-	if xml:find('<' .. prefix .. ':' .. tag .. '>', 1, true) then return true end
-	return false
-end
-
-local function replaceExifTag(xml, prefix, tag, value)
-	local quoted = patternQuote(prefix)
-	local found = false
-	local attr = prefix .. ':' .. tag .. '="'
-	if xml:find(attr, 1, true) then
-		xml = xml:gsub('(' .. quoted .. ':' .. tag .. '=")[^"]*(")', function(open, close)
-			return open .. value .. close
-		end)
-		found = true
-	end
-	local attrSingle = prefix .. ':' .. tag .. "='"
-	if xml:find(attrSingle, 1, true) then
-		xml = xml:gsub('(' .. quoted .. ':' .. tag .. "=')[^']*(')", function(open, close)
-			return open .. value .. close
-		end)
-		found = true
-	end
-	local openElem = '<' .. prefix .. ':' .. tag .. '>'
-	if xml:find(openElem, 1, true) then
-		xml = xml:gsub('(<' .. quoted .. ':' .. tag .. '>%s*)[^<]*(%s*</' .. quoted .. ':' .. tag .. '>)', function(open, close)
-			return open .. value .. close
-		end)
-		found = true
-	end
-	return xml, found
-end
-
-local function looksLikeXmp(xml)
-	return xml:find('x:xmpmeta', 1, true)
-		or xml:find('rdf:RDF', 1, true)
-		or xml:find('<rdf:Description', 1, true)
-end
-
-local function insertExifAttrs(xml, prefix, attrs)
-	local startAt = xml:find('<rdf:Description', 1, true)
-	if not startAt then return nil end
-	local closeAt = xml:find('>', startAt, true)
-	if not closeAt then return nil end
-	local insertAt = closeAt
-	if xml:sub(closeAt - 1, closeAt - 1) == '/' then
-		insertAt = closeAt - 1
-	end
-	local addition = ' ' .. attrs
-	local xmlns = 'xmlns:' .. prefix .. '='
-	if not xml:find(xmlns, 1, true) then
-		addition = ' xmlns:' .. prefix .. '="http://ns.adobe.com/exif/1.0/"' .. addition
-	end
-	return xml:sub(1, insertAt - 1) .. addition .. xml:sub(insertAt)
-end
-
-local function minimalXmp(latText, lonText, altText, altRef)
-	local altitude = ''
-	if altText then
-		altitude = '\n    exif:GPSAltitude="' .. altText .. '"\n    exif:GPSAltitudeRef="' .. altRef .. '"'
-	end
-	return '<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>\n'
-		.. '<x:xmpmeta xmlns:x="adobe:ns:meta/" x:xmptk="GeoFix">\n'
-		.. ' <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">\n'
-		.. '  <rdf:Description rdf:about=""\n'
-		.. '    xmlns:exif="http://ns.adobe.com/exif/1.0/"\n'
-		.. '    exif:GPSLatitude="' .. latText .. '"\n'
-		.. '    exif:GPSLongitude="' .. lonText .. '"' .. altitude .. '>\n'
-		.. '  </rdf:Description>\n'
-		.. ' </rdf:RDF>\n'
-		.. '</x:xmpmeta>\n'
-		.. '<?xpacket end="w"?>\n'
-end
-
---- Merge GPS into an XMP sidecar. Other tags are left in place.
--- A nil or blank document becomes a new sidecar. A non-XMP document is refused.
--- A nil altitude leaves any existing altitude tags unchanged.
--- @return xml, error
-function GeoFixCore.upsertGpsXmp(existing, latitude, longitude, altitude)
-	if type(latitude) ~= 'number' or type(longitude) ~= 'number' then
-		return nil, 'missing coordinates'
-	end
-	local latText, latRef = GeoFixCore.formatExifCoord(latitude, true)
-	local lonText, lonRef = GeoFixCore.formatExifCoord(longitude, false)
-	local altText, altRef
-	if type(altitude) == 'number' then
-		local hundredths = math.floor(math.abs(altitude) * 100 + 0.5)
-		altText = string.format('%d/100', hundredths)
-		altRef = altitude < 0 and '1' or '0'
-	end
-
-	if existing == nil or existing:match('^%s*$') then
-		return minimalXmp(latText, lonText, altText, altRef), nil
-	end
-	if not looksLikeXmp(existing) then
-		return nil, 'sidecar is not XMP'
-	end
-
-	local xml = existing
-	local prefix = exifPrefix(xml)
-	xml = replaceExifTag(xml, prefix, 'GPSLatitude', latText)
-	xml = replaceExifTag(xml, prefix, 'GPSLongitude', lonText)
-	xml = replaceExifTag(xml, prefix, 'GPSLatitudeRef', latRef)
-	xml = replaceExifTag(xml, prefix, 'GPSLongitudeRef', lonRef)
-	if altText then
-		xml = replaceExifTag(xml, prefix, 'GPSAltitude', altText)
-		xml = replaceExifTag(xml, prefix, 'GPSAltitudeRef', altRef)
-	end
-
-	local missing = {}
-	if not hasExifTag(xml, prefix, 'GPSLatitude') then
-		missing[#missing + 1] = prefix .. ':GPSLatitude="' .. latText .. '"'
-	end
-	if not hasExifTag(xml, prefix, 'GPSLongitude') then
-		missing[#missing + 1] = prefix .. ':GPSLongitude="' .. lonText .. '"'
-	end
-	if altText and not hasExifTag(xml, prefix, 'GPSAltitude') then
-		missing[#missing + 1] = prefix .. ':GPSAltitude="' .. altText .. '"'
-	end
-	if altText and not hasExifTag(xml, prefix, 'GPSAltitudeRef') then
-		missing[#missing + 1] = prefix .. ':GPSAltitudeRef="' .. altRef .. '"'
-	end
-	if #missing > 0 then
-		xml = insertExifAttrs(xml, prefix, table.concat(missing, ' '))
-		if not xml then return nil, 'could not find an XMP description' end
-	end
-	return xml, nil
 end
 
 return GeoFixCore
